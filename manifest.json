@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "techspawn.plane-tasks",
+  "name": "Plane Tasks",
+  "version": "1.0.0",
+  "author": "Techspawn",
+  "license": "MIT",
+  "description": "Your open Plane work items in the bar: see what's in progress, open an item, or move it to In Progress / Done without the browser.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Plane Tasks",
+    "description": "Open Plane work items assigned to you",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "refreshMinutes": 5 },
+    "schema": [
+      { "key": "refreshMinutes", "type": "integer", "label": "Refresh every (minutes)", "min": 1, "max": 120, "step": 1, "defaultValue": 5 }
+    ]
+  }
+}

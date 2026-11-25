@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Plane helper for the Plane Tasks bar panel.
+
+  plane-tasks list                                  -> JSON of all my work items (every state)
+  plane-tasks set-state <project> <issue> <state>   -> move an item to a state
+
+Settings come from ~/.config/omarchy/plane-tasks.json:
+  { "workspace": "...", "apiUrl": "https://api.plane.so/api/v1",
+    "webUrl": "https://app.plane.so", "apiKey": "", "projects": [] }
+With no apiKey (or workspace) there, the Plane MCP entry in ~/.claude.json is used.
+"""
+import json, os, sys, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/omarchy/plane-tasks.json")
+CACHE = os.path.join(HOME, ".cache/omarchy/plane-tasks.json")
+GROUPS = ("started", "unstarted", "backlog", "completed", "cancelled")
+PRIORITY = {"urgent": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
+
+
+def settings():
+    s = {"apiUrl": "https://api.plane.so/api/v1", "webUrl": "https://app.plane.so",
+         "workspace": "", "apiKey": "", "projects": []}
+    try:
+        s.update(json.load(open(CONF)))
+    except FileNotFoundError:
+        pass
+    if not s["apiKey"] or not s["workspace"]:
+        try:
+            mcp = json.load(open(os.path.join(HOME, ".claude.json")))["mcpServers"]["plane"]["headers"]
+            s["apiKey"] = s["apiKey"] or mcp.get("Authorization", "").replace("Bearer ", "").strip()
+            s["workspace"] = s["workspace"] or mcp.get("X-Workspace-slug", "")
+        except (OSError, KeyError, ValueError):
+            pass
+    if not s["apiKey"] or not s["workspace"]:
+        fail("No Plane API key/workspace. Set them in " + CONF)
+    return s
+
+
+class ApiError(Exception):
+    pass
+
+
+def fail(msg):
+    print(json.dumps({"error": msg}))
+    sys.exit(1)
+
+
+def call(s, path, method="GET", body=None):
+    req = urllib.request.Request(s["apiUrl"].rstrip("/") + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-API-Key": s["apiKey"], "Content-Type": "application/json",
+                                          "User-Agent": "omarchy-plane-tasks/1.0 (+curl-compatible)", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise ApiError(f"Plane API {e.code} on {path.split('?')[0]}: {e.read().decode()[:160]}")
+    except urllib.error.URLError as e:
+        raise ApiError(f"Can't reach Plane: {e.reason}")
+
+
+def pages(s, path):
+    out, cursor = [], None
+    for _ in range(30):
+        sep = "&" if "?" in path else "?"
+        d = call(s, path + sep + "per_page=100" + (f"&cursor={cursor}" if cursor else ""))
+        if isinstance(d, list):
+            return out + d
+        out += d.get("results", [])
+        if not d.get("next_page_results"):
+            break
+        cursor = d.get("next_cursor")
+    return out
+
+
+def cmd_list():
+    s = settings()
+    ws = s["workspace"]
+    me = call(s, "/users/me/")
+    projects = pages(s, f"/workspaces/{ws}/projects/")
+    if s["projects"]:
+        projects = [p for p in projects if p["identifier"] in s["projects"] or p["id"] in s["projects"]]
+
+    # A project this key can't read is skipped rather than failing the list.
+    def load(p):
+        base = f"/workspaces/{ws}/projects/{p['id']}"
+        try:
+            return p, pages(s, base + "/states/"), pages(s, base + "/issues/")
+        except ApiError:
+            return p, [], []
+
+    tasks, states_by_project = [], {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for p, states, issues in pool.map(load, projects):
+            sid = {st["id"]: st for st in states}
+            states_by_project[p["id"]] = [{"id": st["id"], "name": st["name"], "group": st["group"]}
+                                          for st in sorted(states, key=lambda x: x.get("sequence", 0))]
+            for i in issues:
+                if me["id"] not in (i.get("assignees") or []):
+                    continue
+                st = sid.get(i["state"] if isinstance(i["state"], str) else i["state"].get("id"), {})
+                if st.get("group") not in GROUPS:
+                    continue
+                key = f"{p['identifier']}-{i['sequence_id']}"
+                tasks.append({
+                    "id": i["id"], "key": key, "name": i["name"], "priority": i.get("priority") or "none",
+                    "project": p["id"], "projectName": p["name"],
+                    "state": {"id": st.get("id"), "name": st.get("name"), "group": st.get("group")},
+                    "due": i.get("target_date"), "updated": i.get("updated_at"),
+                    "completed": i.get("completed_at"),
+                    "url": f"{s['webUrl'].rstrip('/')}/{ws}/browse/{key}/",
+                })
+    # Open work by priority and due date; finished work newest first.
+    order = {g: n for n, g in enumerate(GROUPS)}
+
+    def rank(t):
+        g = t["state"]["group"]
+        if g in ("completed", "cancelled"):
+            stamp = t["completed"] or t["updated"] or ""
+            return (order[g], 0, "", "".join(chr(0x10FFFF - ord(c)) for c in stamp))
+        return (order[g], PRIORITY.get(t["priority"], 9), t["due"] or "9999", t["key"])
+    tasks.sort(key=rank)
+    import time
+    out = json.dumps({"me": me.get("display_name") or me.get("email"), "workspace": ws,
+                      "webUrl": s["webUrl"], "fetchedAt": int(time.time()),
+                      "tasks": tasks, "states": states_by_project})
+    # The panel reads this cache so it can open instantly; Plane is slow.
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    with open(CACHE + ".tmp", "w") as f:
+        f.write(out)
+    os.replace(CACHE + ".tmp", CACHE)
+    print(out)
+
+
+def cmd_set_state(project, issue, state):
+    s = settings()
+    call(s, f"/workspaces/{s['workspace']}/projects/{project}/issues/{issue}/", "PATCH", {"state": state})
+    print(json.dumps({"ok": True}))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    try:
+        if a[:1] == ["list"]:
+            cmd_list()
+        elif a[:1] == ["set-state"] and len(a) == 4:
+            cmd_set_state(*a[1:])
+        else:
+            print(__doc__)
+            sys.exit(2)
+    except ApiError as e:
+        fail(str(e))
