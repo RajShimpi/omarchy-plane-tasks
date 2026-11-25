@@ -2,10 +2,11 @@
   "schemaVersion": 1,
   "id": "techspawn.plane-tasks",
   "name": "Plane Tasks",
-  "version": "1.0.0",
-  "author": "Techspawn",
+  "version": "1.1.0",
+  "author": "Raj Shimpi",
   "license": "MIT",
   "description": "Your open Plane work items in the bar: see what's in progress, open an item, or move it to In Progress / Done without the browser.",
+  "repository": "https://github.com/RajShimpi/omarchy-plane-tasks",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Panel.qml" },
   "barWidget": {

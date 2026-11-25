@@ -62,6 +62,7 @@ Panel {
   }
 
   function openTask(t) {
+    if (!/^https?:\/\//i.test(t.url || "")) return
     Quickshell.execDetached(["xdg-open", t.url])
     close()
   }
@@ -119,6 +120,9 @@ Panel {
     onExited: { root.busyTask = ""; root.refresh(true) }
   }
 
+  // Tightens file permissions at shell start, without calling Plane.
+  Component.onCompleted: Quickshell.execDetached([root.helper, "secure"])
+
   Timer {
     interval: 60000
     repeat: true
@@ -149,6 +153,7 @@ Panel {
       radius: height / 2
       color: Commons.Color.accent
       Text {
+        textFormat: Text.PlainText
         id: badge
         anchors.centerIn: parent
         text: root.activeCount > 9 ? "9+" : String(root.activeCount)
@@ -192,6 +197,7 @@ Panel {
             id: hero
             spacing: Style.space(14)
             Text {
+              textFormat: Text.PlainText
               text: "󰄬"
               color: root.fg
               font.family: root.font
@@ -202,6 +208,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
               Text {
+                textFormat: Text.PlainText
                 text: "Plane Tasks"
                 color: root.fg
                 font.family: root.font
@@ -209,6 +216,7 @@ Panel {
                 font.bold: true
               }
               Text {
+                textFormat: Text.PlainText
                 text: ((root.plane.me ? root.plane.me + " · " : "") + root.activeCount + " active · " + root.tasks.length + " total"
                   + (listProc.running ? " · refreshing…" : root.ageMin >= 0 ? " · " + (root.ageMin === 0 ? "just now" : root.ageMin + " min ago") : "")).toUpperCase()
                 color: Qt.darker(root.fg, 1.4)
@@ -247,6 +255,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           visible: root.error !== ""
           width: parent.width
           wrapMode: Text.Wrap
@@ -327,6 +336,7 @@ Panel {
                   spacing: Style.space(2)
 
                   Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     text: row.modelData.name
                     color: root.fg
@@ -340,6 +350,7 @@ Panel {
                     elide: Text.ElideRight
                   }
                   Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     text: [row.modelData.key, row.modelData.state.name, row.modelData.priority !== "none" ? row.modelData.priority : "", root.dueLabel(row.modelData.due)]
                       .filter(function(x) { return x }).join("  ·  ")
@@ -404,6 +415,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               visible: root.shown.length === 0 && root.error === ""
               width: parent.width
               topPadding: Style.space(10)

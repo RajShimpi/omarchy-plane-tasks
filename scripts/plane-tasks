@@ -3,13 +3,17 @@
 
   plane-tasks list                                  -> JSON of all my work items (every state)
   plane-tasks set-state <project> <issue> <state>   -> move an item to a state
+  plane-tasks secure                                -> only tighten file permissions (every run does that)
 
-Settings come from ~/.config/omarchy/plane-tasks.json:
-  { "workspace": "...", "apiUrl": "https://api.plane.so/api/v1",
-    "webUrl": "https://app.plane.so", "apiKey": "", "projects": [] }
-With no apiKey (or workspace) there, the Plane MCP entry in ~/.claude.json is used.
+Settings come from ~/.config/omarchy/plane-tasks.json (kept at mode 0600):
+  { "workspace": "...", "apiKey": "...",
+    "apiUrl": "https://api.plane.so/api/v1", "webUrl": "https://app.plane.so",
+    "projects": [] }
+An empty or missing apiKey / workspace is read from the environment variables
+PLANE_TASKS_API_KEY and PLANE_TASKS_WORKSPACE. The key is only sent to apiUrl,
+over https (plain http is accepted for localhost only).
 """
-import json, os, sys, urllib.request, urllib.error
+import glob, json, os, re, stat, sys, tempfile, time, urllib.request, urllib.error, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -17,24 +21,62 @@ CONF = os.path.join(HOME, ".config/omarchy/plane-tasks.json")
 CACHE = os.path.join(HOME, ".cache/omarchy/plane-tasks.json")
 GROUPS = ("started", "unstarted", "backlog", "completed", "cancelled")
 PRIORITY = {"urgent": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
+def secure():
+    """Makes the settings, the cache and any copies beside them owner-only (0600).
+    The folders are shared with Omarchy and other plugins, so their mode is left alone."""
+    for base in (CONF, CACHE):
+        for path in glob.glob(glob.escape(base) + "*"):
+            try:
+                mode = os.stat(path).st_mode
+                if stat.S_ISREG(mode) and stat.S_IMODE(mode) != 0o600:
+                    os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+
+def safe_url(url):
+    """True for https addresses, and http ones on this computer, without user info."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        u.port  # raises on a bad port
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if not u.hostname or "@" in u.netloc or any(c <= " " for c in url):
+        return False
+    return u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK)
 
 
 def settings():
+    secure()
     s = {"apiUrl": "https://api.plane.so/api/v1", "webUrl": "https://app.plane.so",
          "workspace": "", "apiKey": "", "projects": []}
     try:
-        s.update(json.load(open(CONF)))
+        with open(CONF) as f:
+            conf = json.load(f)
+        if not isinstance(conf, dict):
+            fail("The settings file must hold a JSON object: " + CONF)
+        s.update(conf)
     except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        fail("Can't read the settings file (is it valid JSON?): " + CONF)
+    s["apiKey"] = str(s["apiKey"] or os.environ.get("PLANE_TASKS_API_KEY", "")).strip()
+    s["workspace"] = str(s["workspace"] or os.environ.get("PLANE_TASKS_WORKSPACE", "")).strip()
     if not s["apiKey"] or not s["workspace"]:
-        try:
-            mcp = json.load(open(os.path.join(HOME, ".claude.json")))["mcpServers"]["plane"]["headers"]
-            s["apiKey"] = s["apiKey"] or mcp.get("Authorization", "").replace("Bearer ", "").strip()
-            s["workspace"] = s["workspace"] or mcp.get("X-Workspace-slug", "")
-        except (OSError, KeyError, ValueError):
-            pass
-    if not s["apiKey"] or not s["workspace"]:
-        fail("No Plane API key/workspace. Set them in " + CONF)
+        fail("Not set up: add apiKey and workspace to " + CONF)
+    # The messages below never repeat the key.
+    if not re.fullmatch(r"[!-~]+", s["apiKey"]):
+        fail("apiKey has spaces or unusual characters")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", s["workspace"]):
+        fail("workspace must be the slug from your Plane address (letters, digits, - and _)")
+    for k in ("apiUrl", "webUrl"):
+        if not safe_url(s[k]):
+            fail(k + " must start with https:// (http:// only for localhost)")
+    if not isinstance(s["projects"], list):
+        fail("projects must be a list")
     return s
 
 
@@ -47,25 +89,49 @@ def fail(msg):
     sys.exit(1)
 
 
+def origin(url):
+    u = urllib.parse.urlsplit(url)
+    return u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)
+
+
+class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib resends every header on a redirect, so never let one leave the API's host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if origin(newurl) != origin(req.full_url):
+            raise ApiError("Plane redirected to a different address; not following it. Check apiUrl.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def call(s, path, method="GET", body=None):
-    req = urllib.request.Request(s["apiUrl"].rstrip("/") + path, method=method,
+    url = s["apiUrl"].rstrip("/") + path
+    if not safe_url(s["apiUrl"]):
+        raise ApiError("apiUrl must start with https:// (http:// only for localhost)")
+    handlers = [SameOriginRedirect()]
+    if url.startswith("http:"):  # localhost: a proxy would carry the key in clear text
+        handlers.append(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method=method,
                                  data=json.dumps(body).encode() if body is not None else None,
                                  headers={"X-API-Key": s["apiKey"], "Content-Type": "application/json",
-                                          "User-Agent": "omarchy-plane-tasks/1.0 (+curl-compatible)", "Accept": "application/json"})
+                                          "User-Agent": "omarchy-plane-tasks/1.1 (+curl-compatible)", "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.build_opener(*handlers).open(req, timeout=20) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        raise ApiError(f"Plane API {e.code} on {path.split('?')[0]}: {e.read().decode()[:160]}")
+        raise ApiError(f"Plane API {e.code} on {path.split('?')[0]}: {e.read().decode(errors='replace')[:160]}")
     except urllib.error.URLError as e:
         raise ApiError(f"Can't reach Plane: {e.reason}")
+    except OSError as e:
+        raise ApiError(f"Can't reach Plane: {type(e).__name__}")
+    except ValueError:
+        raise ApiError(f"Plane sent an unreadable reply on {path.split('?')[0]}")
 
 
 def pages(s, path):
     out, cursor = [], None
     for _ in range(30):
         sep = "&" if "?" in path else "?"
-        d = call(s, path + sep + "per_page=100" + (f"&cursor={cursor}" if cursor else ""))
+        d = call(s, path + sep + "per_page=100" + (f"&cursor={urllib.parse.quote(str(cursor), safe=':')}" if cursor else ""))
         if isinstance(d, list):
             return out + d
         out += d.get("results", [])
@@ -122,19 +188,31 @@ def cmd_list():
             return (order[g], 0, "", "".join(chr(0x10FFFF - ord(c)) for c in stamp))
         return (order[g], PRIORITY.get(t["priority"], 9), t["due"] or "9999", t["key"])
     tasks.sort(key=rank)
-    import time
     out = json.dumps({"me": me.get("display_name") or me.get("email"), "workspace": ws,
                       "webUrl": s["webUrl"], "fetchedAt": int(time.time()),
                       "tasks": tasks, "states": states_by_project})
     # The panel reads this cache so it can open instantly; Plane is slow.
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE + ".tmp", "w") as f:
-        f.write(out)
-    os.replace(CACHE + ".tmp", CACHE)
+    write_cache(out)
     print(out)
 
 
+def write_cache(text):
+    """Task titles and your name are private: the cache is created 0600."""
+    folder = os.path.dirname(CACHE)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="plane-tasks.json.", suffix=".tmp", dir=folder)  # 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, CACHE)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def cmd_set_state(project, issue, state):
+    if not all(re.fullmatch(r"[A-Za-z0-9-]{1,64}", x) for x in (project, issue, state)):
+        raise ApiError("set-state needs Plane ids")
     s = settings()
     call(s, f"/workspaces/{s['workspace']}/projects/{project}/issues/{issue}/", "PATCH", {"state": state})
     print(json.dumps({"ok": True}))
@@ -142,13 +220,19 @@ def cmd_set_state(project, issue, state):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    os.umask(0o077)
+    secure()
     try:
         if a[:1] == ["list"]:
             cmd_list()
         elif a[:1] == ["set-state"] and len(a) == 4:
             cmd_set_state(*a[1:])
+        elif a == ["secure"]:
+            print(json.dumps({"ok": True}))
         else:
             print(__doc__)
             sys.exit(2)
     except ApiError as e:
         fail(str(e))
+    except Exception as e:  # an unexpected reply or file: name the kind of error, not its contents
+        fail(f"Unexpected error ({type(e).__name__})")
