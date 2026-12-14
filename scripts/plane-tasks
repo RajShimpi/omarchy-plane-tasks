@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Plane helper for the Plane Tasks bar panel.
 
-  plane-tasks list                                  -> JSON of all my work items (every state)
+  plane-tasks list [--max-age SECONDS] [--quiet]    -> JSON of all my work items (every state)
+  plane-tasks cached                                -> the same list from the cache, without calling Plane
   plane-tasks set-state <project> <issue> <state>   -> move an item to a state
   plane-tasks secure                                -> only tighten file permissions (every run does that)
+
+list asks Plane, writes the cache and prints the list. With --max-age, a list
+that another refresh cached less than SECONDS ago is printed instead, without
+calling Plane. With --quiet, {"ok": true} is printed in place of the list.
 
 Settings come from ~/.config/omarchy/plane-tasks.json (kept at mode 0600):
   { "workspace": "...", "apiKey": "...",
@@ -12,29 +17,143 @@ Settings come from ~/.config/omarchy/plane-tasks.json (kept at mode 0600):
 An empty or missing apiKey / workspace is read from the environment variables
 PLANE_TASKS_API_KEY and PLANE_TASKS_WORKSPACE. The key is only sent to apiUrl,
 over https (plain http is accepted for localhost only).
+
+Every run has a time limit that the helper sets itself, however it is started.
+Before doing anything else it sets an alarm, and when that goes off the kernel
+ends the run whatever it is doing: 100 seconds into a refresh, 40 into a move
+and 20 into any other command. Ten seconds earlier the helper stops by itself
+and prints an error, and one step of a request (connecting, or waiting for the
+next bytes) may take 20 seconds.
+
+One refresh runs at a time, under a lock on the cache's .lock file. The settings
+and the cache are read before the lock is taken; under it Plane is asked and the
+cache is replaced. Waiting for the lock counts towards the run's time, and a run
+that cannot get it ends with an error. The helper starts no other program and the
+lock is not inheritable, so it ends with the run that took it.
+
+The settings file may be 64 KiB, one reply from Plane 16 MiB and the list 2 MiB
+at most; a list holds at most 100 projects, 3000 work items read per project and
+2000 items of yours.
 """
-import glob, json, os, re, stat, sys, tempfile, time, urllib.request, urllib.error, urllib.parse
+import signal, sys
+
+# The hard time limit, in seconds by command (20 for the others). It is set before anything
+# else is done and the signal keeps its default action, so the kernel ends the run then,
+# whatever it is doing.
+HARD = {"list": 100, "set-state": 40}
+if __name__ == "__main__":
+    LIMIT = HARD.get((sys.argv[1:] or [""])[0], 20)
+    signal.alarm(LIMIT)
+
+import contextlib, datetime, fcntl, glob, json, os, re, secrets, stat, threading, time
+import urllib.request, urllib.error, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config/omarchy/plane-tasks.json")
 CACHE = os.path.join(HOME, ".cache/omarchy/plane-tasks.json")
+LOCK = CACHE + ".lock"
 GROUPS = ("started", "unstarted", "backlog", "completed", "cancelled")
 PRIORITY = {"urgent": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 
+CALL_SECONDS = 20                    # the longest one step of a request may take
+MAX_CONF = 64 * 1024                 # bytes of the settings file
+MAX_REPLY = 16 * 1024 * 1024         # bytes read from one reply
+MAX_OUT = 2 * 1024 * 1024            # bytes of the list: what is cached, printed and read back
+MAX_PAGES = 30                       # pages of 100 read from one list
+MAX_PROJECTS, MAX_STATES, MAX_TASKS = 100, 100, 2000
+MAX_KEPT = 20000                     # of my items held in memory while a list is put together
+# What is kept of an entry in a reply, with the most characters of each text. The rest of a
+# reply, such as an item's description, is dropped as soon as its page has been read.
+ME = {"id": 64, "display_name": 320, "email": 320}
+PROJECT = {"id": 64, "identifier": 64, "name": 320}
+STATE = {"id": 64, "name": 240, "group": 64, "sequence": 0}
+ISSUE = {"id": 64, "sequence_id": 0, "name": 1200, "priority": 64, "state": 64,
+         "target_date": 64, "updated_at": 64, "completed_at": 64}
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+# Control characters, line separators, direction overrides and broken surrogates.
+UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+HINT = {401: ": Plane did not accept the API key", 403: ": no access with this API key",
+        404: ": not found (check workspace and apiUrl)", 429: ": too many requests, try again in a few minutes"}
+
+DEADLINE = None            # time.monotonic() to finish by; set by the command line, not when imported
+STOP = threading.Event()   # set when a refresh has failed, so its other requests end early
+FINAL = threading.RLock()  # taken to write the result, so the time limit can't cut into it
+
+
+class ApiError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status  # the HTTP status, when Plane answered with an error
+
+
+class Unusable(Exception):
+    """A file that is not read: the message says why."""
+
+
+def fail(msg):
+    FINAL.acquire()
+    print(json.dumps({"error": msg}), flush=True)
+    sys.exit(1)
+
+
+def time_left():
+    return float("inf") if DEADLINE is None else DEADLINE - time.monotonic()
+
+
+def guard(seconds):
+    """The time limit with a message, ahead of the hard one set at the top of this file. It
+    covers the whole run, the wait for the lock included: the requests watch the clock and
+    give up five seconds early, and the timer ends a run that can't (a name lookup that hangs)."""
+    global DEADLINE
+    DEADLINE = time.monotonic() + seconds - 5
+
+    def expire():
+        with FINAL:
+            print(json.dumps({"error": f"Stopped: not finished within {seconds} seconds"}), flush=True)
+            os._exit(1)
+    timer = threading.Timer(seconds, expire)
+    timer.daemon = True
+    timer.start()
+
+
+def slurp(path, limit, flags=0):
+    """The bytes and the mode of a regular file of at most limit bytes. More is never read."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Unusable("not a regular file")
+        raw = b""
+        while st.st_size <= limit and len(raw) <= limit:
+            part = os.read(fd, limit + 1 - len(raw))
+            if not part:
+                return raw, st.st_mode
+            raw += part
+        raise Unusable(f"larger than {limit >> 10} KiB")
+    finally:
+        os.close(fd)
+
 
 def secure():
     """Makes the settings, the cache and any copies beside them owner-only (0600).
-    The folders are shared with Omarchy and other plugins, so their mode is left alone."""
+    A link is never followed. The folders are shared with Omarchy and other plugins,
+    so their mode is left alone."""
     for base in (CONF, CACHE):
         for path in glob.glob(glob.escape(base) + "*"):
             try:
-                mode = os.stat(path).st_mode
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                mode = os.fstat(fd).st_mode
                 if stat.S_ISREG(mode) and stat.S_IMODE(mode) != 0o600:
-                    os.chmod(path, 0o600)
+                    os.fchmod(fd, 0o600)
             except OSError:
                 pass
+            finally:
+                os.close(fd)
 
 
 def safe_url(url):
@@ -44,49 +163,53 @@ def safe_url(url):
         u.port  # raises on a bad port
     except (ValueError, TypeError, AttributeError):
         return False
-    if not u.hostname or "@" in u.netloc or any(c <= " " for c in url):
+    if not u.hostname or "@" in u.netloc or u.query or u.fragment or any(c <= " " for c in url):
         return False
     return u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK)
+
+
+def read_conf():
+    """The settings file as a dict, {} when there is none. A file that other users can read is
+    not used: secure() has tightened it by now unless it is a link or not ours to change."""
+    try:
+        raw, mode = slurp(CONF, MAX_CONF)
+    except FileNotFoundError:
+        return {}
+    except Unusable as e:
+        fail(f"The settings file is {e}, so it is not read: {CONF}")
+    except OSError:
+        fail("Can't read the settings file: " + CONF)
+    if mode & 0o077:
+        fail("Other users can read the settings file, so it is not used. Run: chmod 600 " + CONF)
+    try:
+        conf = json.loads(raw)
+    except (ValueError, RecursionError):
+        fail("Can't read the settings file (is it valid JSON?): " + CONF)
+    if not isinstance(conf, dict):
+        fail("The settings file must hold a JSON object: " + CONF)
+    return conf
 
 
 def settings():
     secure()
     s = {"apiUrl": "https://api.plane.so/api/v1", "webUrl": "https://app.plane.so",
          "workspace": "", "apiKey": "", "projects": []}
-    try:
-        with open(CONF) as f:
-            conf = json.load(f)
-        if not isinstance(conf, dict):
-            fail("The settings file must hold a JSON object: " + CONF)
-        s.update(conf)
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError):
-        fail("Can't read the settings file (is it valid JSON?): " + CONF)
+    s.update(read_conf())
     s["apiKey"] = str(s["apiKey"] or os.environ.get("PLANE_TASKS_API_KEY", "")).strip()
     s["workspace"] = str(s["workspace"] or os.environ.get("PLANE_TASKS_WORKSPACE", "")).strip()
     if not s["apiKey"] or not s["workspace"]:
         fail("Not set up: add apiKey and workspace to " + CONF)
     # The messages below never repeat the key.
-    if not re.fullmatch(r"[!-~]+", s["apiKey"]):
+    if not re.fullmatch(r"[!-~]{1,512}", s["apiKey"]):
         fail("apiKey has spaces or unusual characters")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", s["workspace"]):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s["workspace"]):
         fail("workspace must be the slug from your Plane address (letters, digits, - and _)")
     for k in ("apiUrl", "webUrl"):
         if not safe_url(s[k]):
-            fail(k + " must start with https:// (http:// only for localhost)")
+            fail(k + " must start with https:// (http:// only for localhost) and have no ? or #")
     if not isinstance(s["projects"], list):
         fail("projects must be a list")
     return s
-
-
-class ApiError(Exception):
-    pass
-
-
-def fail(msg):
-    print(json.dumps({"error": msg}))
-    sys.exit(1)
 
 
 def origin(url):
@@ -103,10 +226,37 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def read_reply(r, where):
+    """The body, read in pieces: neither its size nor a slow trickle is open-ended."""
+    declared = r.headers.get("Content-Length") or ""
+    announced = int(declared) if declared.isdecimal() else 0  # over the limit: not read at all
+    body, size = bytearray(), 0
+    while max(announced, size) <= MAX_REPLY:
+        if STOP.is_set():
+            raise ApiError("Stopped after an earlier error")
+        if time_left() <= 0:
+            raise ApiError("Plane was too slow to answer; stopped waiting")
+        part = r.read1(65536)
+        if not part:
+            return bytes(body)
+        body += part
+        size += len(part)
+    raise ApiError(f"Plane sent more than {MAX_REPLY >> 20} MiB on {where}; not reading it")
+
+
 def call(s, path, method="GET", body=None):
-    url = s["apiUrl"].rstrip("/") + path
+    where = path.split("?")[0]
     if not safe_url(s["apiUrl"]):
         raise ApiError("apiUrl must start with https:// (http:// only for localhost)")
+    # Ids and cursors in a path come from Plane: only plain path and query characters get through.
+    if not re.fullmatch(r"(/[A-Za-z0-9_-]+)+/?(\?[A-Za-z0-9_=&:%.-]*)?", path):
+        raise ApiError("Plane sent an id that can't be used in an address")
+    if STOP.is_set():
+        raise ApiError("Stopped after an earlier error")
+    left = time_left()
+    if left <= 0:
+        raise ApiError("Plane was too slow to answer; stopped waiting")
+    url = s["apiUrl"].rstrip("/") + path
     handlers = [SameOriginRedirect()]
     if url.startswith("http:"):  # localhost: a proxy would carry the key in clear text
         handlers.append(urllib.request.ProxyHandler({}))
@@ -115,118 +265,394 @@ def call(s, path, method="GET", body=None):
                                  headers={"X-API-Key": s["apiKey"], "Content-Type": "application/json",
                                           "User-Agent": "omarchy-plane-tasks/1.1 (+curl-compatible)", "Accept": "application/json"})
     try:
-        with urllib.request.build_opener(*handlers).open(req, timeout=20) as r:
-            return json.load(r)
+        with urllib.request.build_opener(*handlers).open(req, timeout=max(1, min(CALL_SECONDS, left))) as r:
+            raw = read_reply(r, where)
+        return json.loads(raw)
     except urllib.error.HTTPError as e:
-        raise ApiError(f"Plane API {e.code} on {path.split('?')[0]}: {e.read().decode(errors='replace')[:160]}")
+        # Plane's own error text is not read or shown: it is unbounded and may repeat the request.
+        e.close()
+        raise ApiError(f"Plane API {e.code} on {where}{HINT.get(e.code, '')}", e.code)
+    except TimeoutError:
+        raise ApiError("Plane did not answer in time")
     except urllib.error.URLError as e:
-        raise ApiError(f"Can't reach Plane: {e.reason}")
+        if isinstance(e.reason, TimeoutError):
+            raise ApiError("Plane did not answer in time")
+        raise ApiError("Can't reach Plane: " + clean(str(e.reason), 120))
     except OSError as e:
         raise ApiError(f"Can't reach Plane: {type(e).__name__}")
-    except ValueError:
-        raise ApiError(f"Plane sent an unreadable reply on {path.split('?')[0]}")
+    except (ValueError, RecursionError):
+        raise ApiError(f"Plane sent an unreadable reply on {where}")
+
+
+def walk(s, path, each):
+    """Calls each(items) for every page of a list. False when it gave up before the last page."""
+    cursor, seen = None, set()
+    for _ in range(MAX_PAGES):
+        sep = "&" if "?" in path else "?"
+        d = call(s, path + sep + "per_page=100" + (f"&cursor={urllib.parse.quote(cursor, safe=':')}" if cursor else ""))
+        if isinstance(d, list):
+            each(d)
+            return True
+        if not isinstance(d, dict) or not isinstance(d.get("results", []), list):
+            raise ApiError(f"Plane sent an unexpected reply on {path.split('?')[0]}")
+        each(d.get("results", []))
+        if not d.get("next_page_results"):
+            return True
+        cursor = d.get("next_cursor")
+        # A missing, odd or repeated cursor would only fetch the same page again.
+        if not isinstance(cursor, str) or not re.fullmatch(r"[A-Za-z0-9:_-]{1,64}", cursor) or cursor in seen:
+            return False
+        seen.add(cursor)
+    return False
 
 
 def pages(s, path):
-    out, cursor = [], None
-    for _ in range(30):
-        sep = "&" if "?" in path else "?"
-        d = call(s, path + sep + "per_page=100" + (f"&cursor={urllib.parse.quote(str(cursor), safe=':')}" if cursor else ""))
-        if isinstance(d, list):
-            return out + d
-        out += d.get("results", [])
-        if not d.get("next_page_results"):
-            break
-        cursor = d.get("next_cursor")
+    out = []
+    walk(s, path, out.extend)
     return out
 
 
-def cmd_list():
+def slim(x, fields):
+    """Only the fields of an entry that are used (see ME, PROJECT, STATE and ISSUE)."""
+    x = x if isinstance(x, dict) else {}
+    out = {}
+    for k, limit in fields.items():
+        v = x.get(k)
+        if k == "state" and isinstance(v, dict):  # an item's state can come as an object
+            v = v.get("id")
+        out[k] = v[:limit] if isinstance(v, str) else v if type(v) in (int, float) else None
+    return out
+
+
+def clean(v, limit):
+    """Text from Plane, for showing: one line, no control characters, at most limit long."""
+    if not isinstance(v, str):
+        return ""
+    return " ".join(UNSAFE.sub(" ", v[:limit * 4]).split())[:limit]
+
+
+def is_uuid(v):
+    return isinstance(v, str) and bool(UUID.fullmatch(v))
+
+
+def day(v):
+    """A YYYY-MM-DD date, or None."""
+    try:
+        return v if re.fullmatch(r"\d{4}-\d\d-\d\d", v) and datetime.date.fromisoformat(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def stamp(v):
+    """An ISO date and time, or None."""
+    ok = isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:?\d\d)?", v)
+    return v if ok else None
+
+
+def state(x):
+    """A state as the panel gets it, or None."""
+    ok = isinstance(x, dict) and is_uuid(x.get("id")) and isinstance(x.get("group"), str) and re.fullmatch(r"[a-z_]{1,24}", x["group"])
+    return {"id": x["id"], "name": clean(x.get("name"), 60), "group": x["group"]} if ok else None
+
+
+def task(x, s):
+    """A work item as the panel gets it, or None: the ids are UUIDs, text is cut to size, and the
+    address is built here from the settings, never taken from Plane or from the cache."""
+    st = state(x.get("state")) if isinstance(x, dict) else None
+    if not st or st["group"] not in GROUPS or not is_uuid(x.get("id")) or not is_uuid(x.get("project")) \
+            or not isinstance(x.get("key"), str) or not re.fullmatch(r"\w{1,24}-\d{1,9}", x["key"]):
+        return None
+    priority = x.get("priority")
+    return {"id": x["id"], "key": x["key"], "name": clean(x.get("name"), 300) or "(no title)",
+            "priority": priority if isinstance(priority, str) and priority in PRIORITY else "none",
+            "project": x["project"], "projectName": clean(x.get("projectName"), 80), "state": st,
+            "due": day(x.get("due")), "updated": stamp(x.get("updated")), "completed": stamp(x.get("completed")),
+            "url": f"{s['webUrl'].rstrip('/')}/{s['workspace']}/browse/{urllib.parse.quote(x['key'], safe='')}/"}
+
+
+def pack(d, s):
+    """The list as JSON text. Everything that is cached, printed or shown passes through here,
+    whether it came from Plane or from the cache file: a bounded number of checked items, in
+    MAX_OUT bytes at most."""
+    tasks, states = [], {}
+    for x in d["tasks"]:
+        t = task(x, s)
+        if t:
+            tasks.append(t)
+        if len(tasks) == MAX_TASKS:
+            break
+    per_project = d.get("states") if isinstance(d.get("states"), dict) else {}
+    for pid, found in per_project.items():
+        if len(states) == MAX_PROJECTS:
+            break
+        if is_uuid(pid) and isinstance(found, list):
+            states[pid] = [st for st in map(state, found[:MAX_STATES * 2]) if st][:MAX_STATES]
+    at = d.get("fetchedAt")
+    result = {"me": clean(d.get("me"), 80) or None, "workspace": s["workspace"], "webUrl": s["webUrl"],
+              "fetchedAt": at if type(at) is int and 0 <= at < 2 ** 40 else 0, "tasks": tasks, "states": states}
+    note, cut = clean(d.get("warning"), 400), ""
+    while True:
+        if note or cut:
+            result["warning"] = (note + cut).strip()
+        out = json.dumps(result)  # plain ASCII, so its length is its size in bytes
+        if len(out) <= MAX_OUT:
+            return out
+        if not tasks:
+            raise ApiError("The list is too large to keep")
+        tasks = result["tasks"] = tasks[:len(tasks) // 2]
+        cut = f" Only the first {len(tasks)} items fit."
+
+
+def cache_folder():
+    """The cache folder, opened by itself (never through a link) and only when it is yours."""
+    folder = os.path.dirname(CACHE)
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise ApiError("The cache folder must be a real folder, not a link: " + folder)
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        raise ApiError("The cache folder belongs to another user: " + folder)
+    return fd
+
+
+def write_cache(text):
+    """Task titles and your name are private: the cache is written 0600 under a new name inside
+    the checked folder and then renamed over the old one, so no existing file or link is ever
+    opened for writing."""
+    folder = cache_folder()
+    name = os.path.basename(CACHE)
+    tmp = f"{name}.{os.getpid()}-{secrets.token_hex(6)}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.replace(tmp, name, src_dir_fd=folder, dst_dir_fd=folder)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=folder)
+            raise
+    finally:
+        os.close(folder)
+
+
+def load_cache(s):
+    """The cached list when there is one for these settings, else None. Only a regular file
+    (never a link) of at most MAX_OUT bytes is read."""
+    try:
+        d = json.loads(slurp(CACHE, MAX_OUT, os.O_NOFOLLOW)[0])
+    except (OSError, ValueError, RecursionError, Unusable):
+        return None
+    ok = isinstance(d, dict) and isinstance(d.get("tasks"), list) and d.get("workspace") == s["workspace"] and d.get("webUrl") == s["webUrl"]
+    return d if ok else None
+
+
+@contextlib.contextmanager
+def refresh_lock():
+    """One refresh at a time: the cache is written in the order Plane was asked, and bars on
+    several monitors don't all fetch at once. Yields whether there was a wait; waiting counts
+    against the run's time and ends with an error. The lock belongs to this process alone
+    (the file is opened close-on-exec and no program is started) and ends with it."""
+    folder = cache_folder()
+    try:
+        # Never written to or emptied, and never a link: only its lock is used.
+        fd = os.open(os.path.basename(LOCK), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=folder)
+    except OSError:
+        raise ApiError("Can't open the lock file: " + LOCK)
+    finally:
+        os.close(folder)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ApiError("The lock file is not a regular file: " + LOCK)
+        waited = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time_left() <= 0:
+                    raise ApiError("Another refresh is still running")
+                waited = True
+                time.sleep(0.2)
+        yield waited
+    finally:
+        os.close(fd)
+
+
+def cmd_list(max_age=None, quiet=False):
+    # The settings and the cache are read, and the result is printed, outside the lock:
+    # under it are only the requests to Plane and the replacement of the cache.
     s = settings()
+    out = None
+    while out is None:
+        d = load_cache(s) if max_age else None
+        if d and type(d.get("fetchedAt")) is int and 0 <= time.time() - d["fetchedAt"] < max_age:
+            out = pack(d, s)
+            break
+        with refresh_lock() as waited:
+            # After a wait another refresh has just ended: its list is looked at first.
+            if not (waited and max_age):
+                out = fetch(s)
+    FINAL.acquire()
+    print('{"ok": true}' if quiet else out, flush=True)
+
+
+def cmd_cached():
+    s = settings()
+    d = load_cache(s)
+    if not d:
+        raise ApiError("No cached list for these settings yet")
+    out = pack(d, s)
+    FINAL.acquire()
+    print(out, flush=True)
+
+
+def fetch(s):
     ws = s["workspace"]
     me = call(s, "/users/me/")
-    projects = pages(s, f"/workspaces/{ws}/projects/")
-    if s["projects"]:
-        projects = [p for p in projects if p["identifier"] in s["projects"] or p["id"] in s["projects"]]
+    if not isinstance(me, dict) or not is_uuid(me.get("id")):
+        raise ApiError("Plane sent an unexpected reply on /users/me/")
+    me = slim(me, ME)
+    odd = 0  # entries that are not what Plane documents; they are counted, not shown
+    projects, known, listed = [], set(), []
+    every_project = walk(s, f"/workspaces/{ws}/projects/", lambda page: listed.extend(
+        slim(p, PROJECT) for p in page[:max(0, MAX_PAGES * 100 - len(listed))]))
+    for p in listed:
+        ok = is_uuid(p["id"]) and isinstance(p["identifier"], str)
+        if not ok or not re.fullmatch(r"\w{1,24}", p["identifier"]) or p["id"] in known:
+            odd += 1
+            continue
+        known.add(p["id"])
+        if not s["projects"] or p["identifier"] in s["projects"] or p["id"] in s["projects"]:
+            projects.append({"id": p["id"], "identifier": p["identifier"], "name": clean(p.get("name"), 80)})
+    if len(projects) > MAX_PROJECTS:
+        raise ApiError(f"More than {MAX_PROJECTS} projects: name the ones you want in \"projects\" in {CONF}")
 
-    # A project this key can't read is skipped rather than failing the list.
+    failed = []  # the first failure; requests still running then only report that they stopped
+    room = threading.Semaphore(MAX_KEPT)  # for my items, over all projects
+    full = threading.Event()
+
+    def mine(i):
+        return isinstance(i, dict) and isinstance(i.get("assignees"), list) and me["id"] in i["assignees"]
+
     def load(p):
         base = f"/workspaces/{ws}/projects/{p['id']}"
-        try:
-            return p, pages(s, base + "/states/"), pages(s, base + "/issues/")
-        except ApiError:
-            return p, [], []
+        states, issues = [], []
 
-    tasks, states_by_project = [], {}
+        def keep(page):
+            # Only my items are kept, page by page and without their descriptions, so a large
+            # project doesn't pile up in memory.
+            for i in filter(mine, page):
+                if room.acquire(blocking=False):
+                    issues.append(slim(i, ISSUE))
+                else:
+                    full.set()
+        try:
+            walk(s, base + "/states/", lambda page: states.extend(
+                slim(x, STATE) for x in page[:max(0, MAX_STATES * 10 - len(states))]))
+            complete = walk(s, base + "/issues/", keep)
+            return p, states, issues, complete
+        except Exception as e:
+            # A project this key can't read is skipped. Anything else (a rate limit, a server
+            # error, no network) fails the refresh, so a partial list never replaces a full one.
+            if isinstance(e, ApiError) and e.status in (403, 404):
+                return p, [], [], True
+            if not STOP.is_set():
+                STOP.set()
+                failed.append(e)
+            return None
+
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for p, states, issues in pool.map(load, projects):
-            sid = {st["id"]: st for st in states}
-            states_by_project[p["id"]] = [{"id": st["id"], "name": st["name"], "group": st["group"]}
-                                          for st in sorted(states, key=lambda x: x.get("sequence", 0))]
-            for i in issues:
-                if me["id"] not in (i.get("assignees") or []):
-                    continue
-                st = sid.get(i["state"] if isinstance(i["state"], str) else i["state"].get("id"), {})
-                if st.get("group") not in GROUPS:
-                    continue
-                key = f"{p['identifier']}-{i['sequence_id']}"
-                tasks.append({
-                    "id": i["id"], "key": key, "name": i["name"], "priority": i.get("priority") or "none",
-                    "project": p["id"], "projectName": p["name"],
-                    "state": {"id": st.get("id"), "name": st.get("name"), "group": st.get("group")},
-                    "due": i.get("target_date"), "updated": i.get("updated_at"),
-                    "completed": i.get("completed_at"),
-                    "url": f"{s['webUrl'].rstrip('/')}/{ws}/browse/{key}/",
-                })
+        loaded = list(pool.map(load, projects))
+    if failed:
+        raise failed[0]
+
+    tasks, states_by_project, cut = [], {}, []
+    for p, states, issues, complete in loaded:
+        states.sort(key=lambda x: x["sequence"] or 0)
+        states = [st for st in map(state, states) if st][:MAX_STATES]
+        sid = {st["id"]: st for st in states}
+        states_by_project[p["id"]] = states
+        if not complete:
+            cut.append(p["identifier"])
+        for i in issues:
+            st = sid.get(i["state"]) if isinstance(i["state"], str) else None
+            if not st or st["group"] not in GROUPS:
+                continue
+            seq = i["sequence_id"]
+            t = task({"id": i["id"], "key": f"{p['identifier']}-{seq}" if type(seq) is int else None,
+                      "name": i["name"], "priority": i["priority"], "project": p["id"],
+                      "projectName": p["name"], "state": st, "due": i["target_date"],
+                      "updated": i["updated_at"], "completed": i["completed_at"]}, s)
+            if t:
+                tasks.append(t)
+            else:
+                odd += 1
     # Open work by priority and due date; finished work newest first.
     order = {g: n for n, g in enumerate(GROUPS)}
 
     def rank(t):
         g = t["state"]["group"]
         if g in ("completed", "cancelled"):
-            stamp = t["completed"] or t["updated"] or ""
-            return (order[g], 0, "", "".join(chr(0x10FFFF - ord(c)) for c in stamp))
+            when = t["completed"] or t["updated"] or ""
+            return (order[g], 0, "", "".join(chr(0x10FFFF - ord(c)) for c in when))
         return (order[g], PRIORITY.get(t["priority"], 9), t["due"] or "9999", t["key"])
     tasks.sort(key=rank)
-    out = json.dumps({"me": me.get("display_name") or me.get("email"), "workspace": ws,
-                      "webUrl": s["webUrl"], "fetchedAt": int(time.time()),
-                      "tasks": tasks, "states": states_by_project})
+
+    notes = []
+    if not every_project or len(listed) >= MAX_PAGES * 100:
+        notes.append("Not every project was read.")
+    if full.is_set():
+        notes.append(f"Only {MAX_KEPT} of your work items were read.")
+    if cut:
+        notes.append(f"Not every work item was read in {', '.join(cut[:5])}{' and others' if len(cut) > 5 else ''}"
+                     f" (at most {MAX_PAGES * 100} per project).")
+    if len(tasks) > MAX_TASKS:
+        notes.append(f"Showing {MAX_TASKS} of your {len(tasks)} items.")
+    if odd:
+        notes.append(f"Left out {odd} entries that Plane described in an unexpected way.")
+    out = pack({"me": me["display_name"] if clean(me["display_name"], 80) else me["email"],
+                "fetchedAt": int(time.time()), "tasks": tasks, "states": states_by_project,
+                "warning": " ".join(notes)}, s)
     # The panel reads this cache so it can open instantly; Plane is slow.
+    FINAL.acquire()
     write_cache(out)
-    print(out)
-
-
-def write_cache(text):
-    """Task titles and your name are private: the cache is created 0600."""
-    folder = os.path.dirname(CACHE)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="plane-tasks.json.", suffix=".tmp", dir=folder)  # 0600
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(tmp, CACHE)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    return out
 
 
 def cmd_set_state(project, issue, state):
-    if not all(re.fullmatch(r"[A-Za-z0-9-]{1,64}", x) for x in (project, issue, state)):
+    if not all(is_uuid(x) for x in (project, issue, state)):
         raise ApiError("set-state needs Plane ids")
     s = settings()
-    call(s, f"/workspaces/{s['workspace']}/projects/{project}/issues/{issue}/", "PATCH", {"state": state})
-    print(json.dumps({"ok": True}))
+    d = call(s, f"/workspaces/{s['workspace']}/projects/{project}/issues/{issue}/", "PATCH", {"state": state})
+    now = d.get("state") if isinstance(d, dict) else None
+    now = now.get("id") if isinstance(now, dict) else now
+    if isinstance(now, str) and now.lower() != state.lower():
+        raise ApiError("Plane answered, but the item is not in the new state")
+    FINAL.acquire()
+    print(json.dumps({"ok": True}), flush=True)
+
+
+def list_options(a):
+    """(max_age, quiet) from what follows "list". Anything else there is ignored, as it always was."""
+    v = a[a.index("--max-age") + 1:a.index("--max-age") + 2] if "--max-age" in a else []
+    return (int(v[0]) if v and v[0].isdecimal() and len(v[0]) < 9 else None), "--quiet" in a
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
     os.umask(0o077)
-    secure()
     try:
+        guard(LIMIT - 10)
+        secure()
         if a[:1] == ["list"]:
-            cmd_list()
+            cmd_list(*list_options(a[1:]))
         elif a[:1] == ["set-state"] and len(a) == 4:
             cmd_set_state(*a[1:])
+        elif a == ["cached"]:
+            cmd_cached()
         elif a == ["secure"]:
             print(json.dumps({"ok": True}))
         else:

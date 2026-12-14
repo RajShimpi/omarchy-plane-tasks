@@ -18,21 +18,27 @@ This is a community plugin. It is not made or endorsed by Plane.
 - Click an item to open it in your browser.
 - Buttons move an item to In Progress or Done, or reopen a finished one (to
   Todo). The first state of that group in the project is used.
-- The list is refreshed every few minutes, with the refresh button, or with
-  `r`. It is cached on disk, so the panel opens at once.
+- Once it is set up, the list is refreshed in the background every 5 minutes,
+  whether the panel is open or closed, so the badge stays current. You can
+  change the interval or turn the background refresh off (see
+  [Settings](#settings)). The refresh button and `r` refresh at any time.
+- The list is cached on disk, so the panel opens at once. Its age is shown in
+  the panel header. If a refresh fails, the error is shown and the last list
+  that worked stays.
 - `Esc` closes the panel and `Tab` moves to the next bar panel. To bind a key:
   `omarchy-shell techspawn.plane-tasks toggle`
 
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/RajShimpi/omarchy-plane-tasks
-omarchy bar put techspawn.plane-tasks
+omarchy plugin add https://github.com/RajShimpi/omarchy-plane-tasks --enable
 ```
 
-You can also use **Install plugin** in the Omarchy menu with the repository URL.
+This puts the widget in the right section of the bar. Moving it is optional,
+for example `omarchy bar move techspawn.plane-tasks --section left`.
 
-Then set it up.
+The plugin then needs to be set up by hand: it shows nothing, and contacts
+nothing, until the settings file below holds your workspace and API token.
 
 ## Setup
 
@@ -59,7 +65,10 @@ Press `r` in the panel.
 ## Settings
 
 `~/.config/omarchy/plane-tasks.json`. The plugin reads this file and sets its
-mode to `0600`; it never creates it or changes its contents.
+mode to `0600`; it never creates it or changes its contents. A settings file
+that other users can read is not used: this happens when it is a link to such
+a file (a link's target is never changed), and the error tells you to run
+`chmod 600` on it. A settings file larger than 64 KiB is not read.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -77,11 +86,17 @@ in a terminal affects command-line use only.
 Both addresses must use `https://`. Plain `http://` is accepted only for
 `localhost`, `127.0.0.1` and `::1`.
 
-How often the list refreshes is a widget setting (default 5 minutes):
+How often the list refreshes in the background is a widget setting, in
+minutes (default 5). `0` turns the background refresh off: Plane is then only
+asked when you open the panel (if the list is older than a minute) or press
+the refresh button or `r`.
 
 ```bash
 omarchy bar set techspawn.plane-tasks refreshMinutes 10 --json
+omarchy bar set techspawn.plane-tasks refreshMinutes 0 --json    # no background refresh
 ```
+
+A refresh that fails is not tried again before the next one is due.
 
 ## Remove
 
@@ -89,10 +104,10 @@ omarchy bar set techspawn.plane-tasks refreshMinutes 10 --json
 omarchy plugin remove techspawn.plane-tasks
 ```
 
-To delete your settings (including the token) and the cache:
+To delete your settings (including the token), the cache and its lock file:
 
 ```bash
-rm -f ~/.config/omarchy/plane-tasks.json ~/.cache/omarchy/plane-tasks.json
+rm -f ~/.config/omarchy/plane-tasks.json ~/.cache/omarchy/plane-tasks.json ~/.cache/omarchy/plane-tasks.json.*
 ```
 
 Revoke the token in Plane if you no longer need it.
@@ -109,21 +124,37 @@ Revoke the token in Plane if you no longer need it.
 | Path | Use |
 | --- | --- |
 | `~/.config/omarchy/plane-tasks.json` | Read: your settings and token. Mode set to `0600`. |
-| `~/.cache/omarchy/plane-tasks.json` | Written (`0600`): your display name or email, the workspace slug and your work items. |
-| `~/.cache/omarchy/plane-tasks.json.*.tmp` | Short-lived file used to replace the cache safely. |
+| `~/.cache/omarchy/plane-tasks.json` | Written (`0600`, at most 2 MiB): your display name or email, the workspace slug and your work items. |
+| `~/.cache/omarchy/plane-tasks.json.*.tmp` | Short-lived file (`0600`) used to replace the cache in one step. |
+| `~/.cache/omarchy/plane-tasks.json.lock` | Empty file (`0600`) that lets only one refresh run at a time. |
 
-Copies of either file with the same name plus a suffix (such as a `.bak`) are
-also set to `0600`. This happens when the shell starts the widget and on every
-helper run. The shared `omarchy` folders keep their own permissions. No other
-files are read.
+Copies of the settings or the cache with the same name plus a suffix (such as
+a `.bak`) are also set to `0600`. This happens when the shell starts the widget
+and on every helper run. Links are not followed. The shared `omarchy` folders
+keep their own permissions. No other files are read.
+
+The cache is replaced by writing a new file beside it and renaming that over
+the old one; an existing file is never opened for writing. Nothing is written
+when `~/.cache/omarchy` is a link or belongs to another user, and a cache or
+lock file that is a link is not used. The panel does not read the cache file
+itself: it asks the helper, which hands over a checked list of at most 2 MiB
+and 2000 items.
 
 The plugin talks only to `apiUrl`, sending the token in the `X-API-Key`
-header. It reads your user, the projects, their states and their work items
-(items not assigned to you are discarded on your computer), and changes only an
-item's state when you press a button. Redirects to another address are refused.
+header, with certificate checking on. It reads your user, the projects, their
+states and their work items (items not assigned to you are discarded on your
+computer), and changes only an item's state when you press a button. Redirects
+to another address are refused. The token is never put in a command line, the
+cache, the log or an error message, and the text of Plane's error replies is
+not shown: an error names the HTTP status and the request path only.
 
-Opening an item passes its web address, which contains the workspace slug and
-item key, to `xdg-open` and your browser. Moving an item passes the project,
+What Plane sends is checked before it is shown or stored: ids must be UUIDs,
+titles and names are cut to a fixed length and stripped of control characters,
+dates must be dates, and all text is shown as plain text.
+
+Opening an item passes its web address to `xdg-open` and your browser. The
+address is built from `webUrl`, the workspace slug and the item key, and is
+only opened when it starts with `webUrl`. Moving an item passes the project,
 item and state ids to the helper as arguments.
 
 ## Command line
@@ -131,16 +162,39 @@ item and state ids to the helper as arguments.
 The panel runs `scripts/plane-tasks`, which prints JSON:
 
 ```bash
-scripts/plane-tasks list
+scripts/plane-tasks list                 # ask Plane, write the cache, print the list
+scripts/plane-tasks list --max-age 300   # reuse a list cached less than 300 s ago
+scripts/plane-tasks list --quiet         # print {"ok": true} instead of the list
+scripts/plane-tasks cached               # print the cached list without asking Plane
 scripts/plane-tasks set-state <project-id> <item-id> <state-id>
-scripts/plane-tasks secure       # only tighten file permissions
+scripts/plane-tasks secure               # only tighten file permissions
 ```
+
+A failure prints `{"error": "..."}` and exits with status 1.
 
 ## Limits
 
-- Every refresh reads all work items of the selected projects (up to 3000 per
-  project). On a large workspace, set `projects` and a longer refresh interval.
-- A project the token cannot read is left out without an error.
+- Every refresh reads all work items of the selected projects. On a large
+  workspace, set `projects` and a longer refresh interval.
+- A refresh reads at most 100 projects (more is an error asking you to set
+  `projects`), 3000 work items per project, 20000 items of yours in all and
+  16 MiB per reply, and keeps at most 2000 of your items in a list of at most
+  2 MiB. When a limit cuts the list short, the panel says so.
+- The helper limits its own running time, however it is started (the panel,
+  a key or a script). Before doing anything else it sets an alarm, and when
+  that goes off the kernel ends the run whatever it is doing: 100 seconds into
+  a refresh, 40 into a move and 20 into any other command. Ten seconds earlier
+  the helper stops by itself and prints an error. One step of a request
+  (connecting, or waiting for the next bytes) may take 20 seconds.
+- One refresh runs at a time, under a lock on `plane-tasks.json.lock`. The
+  settings and the cache are read before the lock is taken; under it Plane is
+  asked and the cache is replaced. Another refresh waits for the lock within
+  its own time limit, and fails with an error if it cannot get it. The helper
+  starts no other program, and the lock ends with the run that took it.
+- A project the token cannot read (Plane answers 403 or 404 for it) is left
+  out without an error. Any other failure, such as a rate limit, a server
+  error or no network, fails the whole refresh instead of showing part of the
+  list.
 
 ## License
 

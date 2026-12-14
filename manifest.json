@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "techspawn.plane-tasks",
   "name": "Plane Tasks",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Raj Shimpi",
   "license": "MIT",
-  "description": "Your open Plane work items in the bar: see what's in progress, open an item, or move it to In Progress / Done without the browser.",
+  "description": "Your open Plane work items in the bar: see what's in progress, open an item, or move it to In Progress / Done without the browser. Needs a Plane API token in a settings file you create; once set up it refreshes in the background every few minutes (adjustable, 0 = off).",
   "repository": "https://github.com/RajShimpi/omarchy-plane-tasks",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Panel.qml" },
@@ -17,7 +17,7 @@
     "defaultSection": "right",
     "defaults": { "refreshMinutes": 5 },
     "schema": [
-      { "key": "refreshMinutes", "type": "integer", "label": "Refresh every (minutes)", "min": 1, "max": 120, "step": 1, "defaultValue": 5 }
+      { "key": "refreshMinutes", "type": "integer", "label": "Background refresh every (minutes, 0 = off)", "min": 0, "max": 120, "step": 1, "defaultValue": 5 }
     ]
   }
 }

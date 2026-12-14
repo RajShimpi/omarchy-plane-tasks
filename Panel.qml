@@ -7,8 +7,10 @@ import qs.Ui
 
 // Plane Tasks: open work items assigned to you. scripts/plane-tasks talks to
 // the Plane API and writes ~/.cache/omarchy/plane-tasks.json; this panel shows
-// that cache and refreshes it when it is older than refreshMinutes (every bar
-// shares the one cache, so a second monitor doesn't double the API calls).
+// that cache and refreshes it when it is older than refreshMinutes. Every bar
+// shares the one cache and the helper runs one refresh at a time, so a second
+// monitor doesn't double the API calls. The cache is never read here directly:
+// "plane-tasks cached" prints it checked and bounded in size.
 Panel {
   id: root
   moduleName: "techspawn.plane-tasks"
@@ -16,19 +18,33 @@ Panel {
   manageIpc: true
 
   readonly property string cachePath: Quickshell.env("HOME") + "/.cache/omarchy/plane-tasks.json"
-  readonly property string helper: Qt.resolvedUrl("scripts/plane-tasks").toString().replace(/^file:\/\//, "")
-  readonly property int refreshMinutes: Math.max(1, Number(setting("refreshMinutes", 5)) || 5)
+  readonly property string helper: decodeURIComponent(Qt.resolvedUrl("scripts/plane-tasks").toString().replace(/^file:\/\//, ""))
+  // Minutes between refreshes while the panel is closed. 0 turns those off:
+  // Plane is then only asked when the panel is opened or refresh is pressed.
+  readonly property int refreshMinutes: {
+    var v = setting("refreshMinutes", 5)
+    var n = typeof v === "number" ? v : parseFloat(v)
+    return n > 0 ? Math.min(1440, Math.max(1, Math.round(n))) : n === 0 ? 0 : 5
+  }
+  readonly property int staleSec: Math.max(1, refreshMinutes) * 60
+  // The helper prints a list of at most 2 MiB and 2000 items; more is not parsed.
+  readonly property int maxListBytes: 2 * 1024 * 1024
+  readonly property int maxTasks: 2000
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
 
-  property var plane: ({ tasks: [], states: {} })
+  property var plane: ({ me: "", webUrl: "", fetchedAt: 0, warning: "", tasks: [], states: {} })
   property string error: ""
+  property string moveError: ""
   property string filter: "started"
   property int limit: 50
   property string busyTask: ""
   property int nowSec: Math.floor(Date.now() / 1000)
+  property int lastTrySec: 0
+  property bool refreshQueued: false
+  property bool showQueued: false
 
-  readonly property var tasks: plane.tasks || []
+  readonly property var tasks: plane.tasks
   // Plane's state groups, in the order the tabs and the "All" view use.
   readonly property var groupOrder: ["started", "unstarted", "backlog", "completed", "cancelled"]
   readonly property var groupLabels: ({ started: "In Progress", unstarted: "Todo", backlog: "Backlog", completed: "Done", cancelled: "Cancelled" })
@@ -42,14 +58,67 @@ Panel {
   readonly property var shown: matching.slice(0, limit)
   readonly property int ageMin: plane.fetchedAt ? Math.floor((nowSec - plane.fetchedAt) / 60) : -1
 
+  // force: the refresh button, r, or after a move. Otherwise Plane is only
+  // asked when the list is stale, and no sooner after the last try (which may
+  // have failed) than a refresh is due anyway.
   function refresh(force) {
-    if (listProc.running) return
-    if (!force && ageMin >= 0 && ageMin < refreshMinutes) return
+    if (listProc.running) {
+      // The answer on its way may predate what was just changed: ask again after it.
+      if (force) refreshQueued = true
+      return
+    }
+    var now = Math.floor(Date.now() / 1000)
+    if (!force && ((plane.fetchedAt > 0 && now >= plane.fetchedAt && now - plane.fetchedAt < staleSec)
+                   || (now >= lastTrySec && now - lastTrySec < staleSec))) return
+    lastTrySec = now
+    refreshQueued = false
+    // An automatic refresh takes the list another bar fetched a moment ago.
+    listProc.command = [helper, "list", "--quiet"].concat(force ? [] : ["--max-age", String(staleSec)])
     listProc.running = true
   }
 
+  // Asks the helper for the cached list. A change that comes while it runs is read after it.
+  function loadCache() {
+    if (showProc.running) { showQueued = true; return }
+    showQueued = false
+    showProc.running = true
+  }
+
+  function str(v, max) { return typeof v === "string" ? v.slice(0, max) : "" }
+
+  // Takes the helper's list. It is bounded there; the size, the number of
+  // items and the length of every string are checked again before anything
+  // is kept, so nothing oversized is parsed, held or drawn. True when taken.
+  function adopt(text) {
+    if (typeof text !== "string" || text.length > maxListBytes) return false
+    var d = null
+    try { d = JSON.parse(text) } catch (e) { return false }
+    if (!d || typeof d !== "object" || !Array.isArray(d.tasks)) return false
+    var tasks = [], states = ({})
+    var all = d.states && typeof d.states === "object" ? d.states : ({})
+    for (var i = 0; i < d.tasks.length && i < 2 * maxTasks && tasks.length < maxTasks; i++) {
+      var t = d.tasks[i]
+      var st = t && typeof t === "object" ? t.state : null
+      if (!st || typeof st !== "object" || groupOrder.indexOf(st.group) < 0) continue
+      var project = str(t.project, 64)
+      tasks.push({ id: str(t.id, 64), key: str(t.key, 64), name: str(t.name, 300), priority: str(t.priority, 16),
+                   project: project, due: /^\d{4}-\d\d-\d\d$/.test(t.due) ? t.due : "", url: str(t.url, 2048),
+                   state: { name: str(st.name, 60), group: st.group } })
+      // Only the states of projects that have an item are kept, 100 each.
+      if (Array.isArray(states[project]) || !Array.isArray(all[project])) continue
+      states[project] = all[project].slice(0, 100).filter(function(s) {
+        return s && typeof s === "object" && typeof s.id === "string" && typeof s.group === "string"
+      }).map(function(s) { return { id: s.id.slice(0, 64), group: s.group.slice(0, 24) } })
+    }
+    plane = { me: str(d.me, 40), webUrl: str(d.webUrl, 2048), fetchedAt: Number(d.fetchedAt) || 0, warning: str(d.warning, 450),
+              tasks: tasks, states: states }
+    nowSec = Math.floor(Date.now() / 1000)
+    return true
+  }
+
   function stateIn(task, group) {
-    var list = (plane.states || {})[task.project] || []
+    var list = plane.states[task.project]
+    if (!Array.isArray(list)) return null
     return list.filter(function(s) { return s.group === group })[0] || null
   }
 
@@ -57,12 +126,15 @@ Panel {
     var st = stateIn(task, group)
     if (!st || setProc.running) return
     busyTask = task.id
+    moveError = ""
     setProc.command = [helper, "set-state", task.project, task.id, st.id]
     setProc.running = true
   }
 
+  // Only an http(s) address under the Plane web address from the settings is opened.
   function openTask(t) {
-    if (!/^https?:\/\//i.test(t.url || "")) return
+    var base = plane.webUrl.replace(/\/+$/, "") + "/"
+    if (!/^https?:\/\/\S+$/i.test(t.url) || t.url.indexOf(base) !== 0) return
     Quickshell.execDetached(["xdg-open", t.url])
     close()
   }
@@ -81,32 +153,59 @@ Panel {
     return p === "urgent" ? "#e5484d" : p === "high" ? "#f76b15" : p === "medium" ? "#ffc53d" : p === "low" ? "#3e9bff" : Qt.darker(root.fg, 1.8)
   }
 
-  onOpenedChanged: if (opened) { nowSec = Math.floor(Date.now() / 1000); refresh(false) }
+  onOpenedChanged: {
+    if (opened) { nowSec = Math.floor(Date.now() / 1000); refresh(false) }
+    else moveError = ""
+  }
   onFilterChanged: { limit = 50; list.contentY = 0 }
 
+  // Only says when the cache changed (this bar, another bar or the command
+  // line refreshed it). The file's content is never loaded here.
   FileView {
     path: root.cachePath
+    preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
-      try { root.plane = JSON.parse(text()); root.nowSec = Math.floor(Date.now() / 1000) } catch (e) {}
+    onFileChanged: root.loadCache()
+  }
+
+  Process {
+    id: showProc
+    command: [root.helper, "cached"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var before = root.plane.fetchedAt
+        if (root.adopt(text)) {
+          // A newer list means a refresh worked since, here or on another bar.
+          if (root.plane.fetchedAt > before) root.error = ""
+          return
+        }
+        // No list yet: fetch one now, unless refreshing while closed is turned off.
+        if (root.plane.fetchedAt === 0 && root.refreshMinutes > 0) root.refresh(false)
+      }
     }
-    onLoadFailed: root.refresh(true)
+    onRunningChanged: if (!running && root.showQueued) Qt.callLater(root.loadCache)
   }
 
   Process {
     id: listProc
-    command: [root.helper, "list"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // --quiet: only {"ok": true} or {"error": "..."} comes back. The list
+        // itself is always read from the cache, which the helper writes in
+        // the order it asked Plane, so an older answer can't replace a newer one.
+        var failure = "Plane helper returned no data"
         try {
-          var d = JSON.parse(text)
-          root.error = d.error || ""
-        } catch (e) { root.error = "Plane helper returned no data" }
+          var d = text.length <= 4096 ? JSON.parse(text) : null
+          if (d && typeof d === "object") failure = d.ok === true ? "" : typeof d.error === "string" ? d.error : failure
+        } catch (e) {}
+        root.error = failure.slice(0, 300)
+        if (failure === "") root.loadCache()
       }
     }
+    onRunningChanged: if (!running && root.refreshQueued) Qt.callLater(root.refresh, true)
   }
 
   Process {
@@ -114,20 +213,33 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try { var d = JSON.parse(text); root.error = d.error || "" } catch (e) {}
+        // Anything but {"ok": true} is a failed move, and stays on show while
+        // the list is fetched again to tell what state the item is in now.
+        var failure = "Plane helper returned no data; the item may not have moved"
+        try {
+          var d = text.length <= 4096 ? JSON.parse(text) : null
+          if (d && typeof d === "object") failure = d.ok === true ? "" : typeof d.error === "string" ? d.error : failure
+        } catch (e) {}
+        root.moveError = failure.slice(0, 300)
       }
     }
-    onExited: { root.busyTask = ""; root.refresh(true) }
+    onRunningChanged: if (!running) { root.busyTask = ""; root.refresh(true) }
   }
 
-  // Tightens file permissions at shell start, without calling Plane.
-  Component.onCompleted: Quickshell.execDetached([root.helper, "secure"])
+  // Shows the cached list at shell start, without calling Plane. Like every
+  // run of the helper, this also tightens the file permissions.
+  Component.onCompleted: loadCache()
 
+  // Keeps the "n min ago" label current, and refreshes a stale list while the
+  // panel is closed unless that is turned off (refreshMinutes: 0).
   Timer {
     interval: 60000
     repeat: true
-    running: true
-    onTriggered: { root.nowSec = Math.floor(Date.now() / 1000); root.refresh(false) }
+    running: root.opened || root.refreshMinutes > 0
+    onTriggered: {
+      root.nowSec = Math.floor(Date.now() / 1000)
+      if (root.refreshMinutes > 0) root.refresh(false)
+    }
   }
 
   implicitWidth: button.implicitWidth
@@ -139,6 +251,7 @@ Panel {
     bar: root.bar
     text: "󰄲"
     tooltipText: root.activeCount + " active Plane task" + (root.activeCount === 1 ? "" : "s")
+      + (root.error !== "" ? " (last refresh failed)" : "")
     onPressed: function(b) { root.toggle() }
 
     // Count of active (non-backlog) items, as a small badge on the icon.
@@ -254,12 +367,18 @@ Panel {
           onChanged: function(v) { root.filter = v }
         }
 
+        // A failed move, a failed refresh (the list below is then the last
+        // one that worked, with its age in the header), or a note that the
+        // list is incomplete.
         Text {
           textFormat: Text.PlainText
-          visible: root.error !== ""
+          visible: text !== ""
           width: parent.width
           wrapMode: Text.Wrap
-          text: root.error
+          maximumLineCount: 4
+          elide: Text.ElideRight
+          text: [root.moveError, root.error, root.error === "" ? root.plane.warning : ""]
+            .filter(function(x) { return x }).join("\n").slice(0, 800)
           color: Commons.Color.accent
           font.family: root.font
           font.pixelSize: Style.font.bodySmall
