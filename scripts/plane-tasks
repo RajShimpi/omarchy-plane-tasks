@@ -224,12 +224,18 @@ def origin(url):
     return u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)
 
 
+def api_base(url):
+    """The address every request starts with, in one spelling: scheme, host, port and path.
+    Two deployments behind one proxy differ only in the path, so it is part of the scope."""
+    return [*origin(url), urllib.parse.urlsplit(url).path.rstrip("/")]
+
+
 def scope(s):
-    """What a cached list belongs to, as one digest: the API's origin, the workspace, the web
-    address, the project filter and the API key. The key is the secret of a slow keyed hash
+    """What a cached list belongs to, as one digest: the full API base address (scheme, host,
+    port and path), the workspace, the web address, the project filter and the API key. The key is the secret of a slow keyed hash
     (PBKDF2-HMAC-SHA256, 100000 rounds) over the other four, so the cache holds neither the key
     nor anything a guess at it could be checked against cheaply."""
-    public = json.dumps([origin(s["apiUrl"]), s["workspace"], s["webUrl"].rstrip("/"), s["projects"]], sort_keys=True)
+    public = json.dumps([api_base(s["apiUrl"]), s["workspace"], s["webUrl"].rstrip("/"), s["projects"]], sort_keys=True)
     return hashlib.pbkdf2_hmac("sha256", s["apiKey"].encode(), b"omarchy-plane-tasks cache scope 1\0" + public.encode(), 100000).hex()
 
 

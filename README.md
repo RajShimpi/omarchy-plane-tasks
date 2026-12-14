@@ -136,7 +136,7 @@ and on every helper run. Links are not followed. The shared `omarchy` folders
 keep their own permissions. No other files are read.
 
 The cached list belongs to the settings it was fetched with: the API address
-(scheme, host and port), the workspace, the web address, the project filter
+(scheme, host, port and path), the workspace, the web address, the project filter
 and the token, and to the account the token belongs to. The token itself is
 never written to the cache: it holds one digest of those settings, in which
 the token only enters as the secret of a slow keyed hash (PBKDF2-HMAC-SHA256,
