@@ -4,7 +4,7 @@ Your open [Plane](https://plane.so) work items in the Omarchy bar: see what is
 in progress, open an item, or move it to In Progress or Done without opening
 the board.
 
-Plugin id: `techspawn.plane-tasks`
+Plugin id: `rajshimpi.plane-tasks`
 
 This is a community plugin. It is not made or endorsed by Plane.
 
@@ -24,9 +24,11 @@ This is a community plugin. It is not made or endorsed by Plane.
   [Settings](#settings)). The refresh button and `r` refresh at any time.
 - The list is cached on disk, so the panel opens at once. Its age is shown in
   the panel header. If a refresh fails, the error is shown and the last list
-  that worked stays.
+  that worked stays, as long as the settings are the ones it was fetched with.
+  After a change of token, account, API address or workspace nothing of the
+  old list is shown, also when Plane cannot be reached.
 - `Esc` closes the panel and `Tab` moves to the next bar panel. To bind a key:
-  `omarchy-shell techspawn.plane-tasks toggle`
+  `omarchy-shell rajshimpi.plane-tasks toggle`
 
 ## Install
 
@@ -35,7 +37,7 @@ omarchy plugin add https://github.com/RajShimpi/omarchy-plane-tasks --enable
 ```
 
 This puts the widget in the right section of the bar. Moving it is optional,
-for example `omarchy bar move techspawn.plane-tasks --section left`.
+for example `omarchy bar move rajshimpi.plane-tasks --section left`.
 
 The plugin then needs to be set up by hand: it shows nothing, and contacts
 nothing, until the settings file below holds your workspace and API token.
@@ -92,8 +94,8 @@ asked when you open the panel (if the list is older than a minute) or press
 the refresh button or `r`.
 
 ```bash
-omarchy bar set techspawn.plane-tasks refreshMinutes 10 --json
-omarchy bar set techspawn.plane-tasks refreshMinutes 0 --json    # no background refresh
+omarchy bar set rajshimpi.plane-tasks refreshMinutes 10 --json
+omarchy bar set rajshimpi.plane-tasks refreshMinutes 0 --json    # no background refresh
 ```
 
 A refresh that fails is not tried again before the next one is due.
@@ -101,7 +103,7 @@ A refresh that fails is not tried again before the next one is due.
 ## Remove
 
 ```bash
-omarchy plugin remove techspawn.plane-tasks
+omarchy plugin remove rajshimpi.plane-tasks
 ```
 
 To delete your settings (including the token), the cache and its lock file:
@@ -132,6 +134,16 @@ Copies of the settings or the cache with the same name plus a suffix (such as
 a `.bak`) are also set to `0600`. This happens when the shell starts the widget
 and on every helper run. Links are not followed. The shared `omarchy` folders
 keep their own permissions. No other files are read.
+
+The cached list belongs to the settings it was fetched with: the API address
+(scheme, host and port), the workspace, the web address, the project filter
+and the token, and to the account the token belongs to. The token itself is
+never written to the cache: it holds one digest of those settings, in which
+the token only enters as the secret of a slow keyed hash (PBKDF2-HMAC-SHA256,
+100000 rounds), and the id of the account. With other settings the helper gives no
+cached list, the panel clears its items, counts and badge, and the next
+refresh removes the old cache before it asks Plane, whether or not it then
+succeeds. A cache written by version 1.1.1 or older is fetched again once.
 
 The cache is replaced by writing a new file beside it and renaming that over
 the old one; an existing file is never opened for writing. Nothing is written

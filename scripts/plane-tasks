@@ -34,6 +34,13 @@ lock is not inheritable, so it ends with the run that took it.
 The settings file may be 64 KiB, one reply from Plane 16 MiB and the list 2 MiB
 at most; a list holds at most 100 projects, 3000 work items read per project and
 2000 items of yours.
+
+The cached list belongs to the settings it was fetched with: the address of the
+API (scheme, host and port), the workspace, the web address, the project filter
+and the API key, kept in the cache as one digest (the key goes through a slow
+keyed hash, so it is neither stored there nor readable from it), and to the account the
+key belonged to. With other settings there is no cached list, and a refresh under
+them removes the old cache before it asks Plane, whether or not it then succeeds.
 """
 import signal, sys
 
@@ -45,7 +52,7 @@ if __name__ == "__main__":
     LIMIT = HARD.get((sys.argv[1:] or [""])[0], 20)
     signal.alarm(LIMIT)
 
-import contextlib, datetime, fcntl, glob, json, os, re, secrets, stat, threading, time
+import contextlib, datetime, fcntl, glob, hashlib, json, os, re, secrets, stat, threading, time
 import urllib.request, urllib.error, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
@@ -215,6 +222,22 @@ def settings():
 def origin(url):
     u = urllib.parse.urlsplit(url)
     return u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)
+
+
+def scope(s):
+    """What a cached list belongs to, as one digest: the API's origin, the workspace, the web
+    address, the project filter and the API key. The key is the secret of a slow keyed hash
+    (PBKDF2-HMAC-SHA256, 100000 rounds) over the other four, so the cache holds neither the key
+    nor anything a guess at it could be checked against cheaply."""
+    public = json.dumps([origin(s["apiUrl"]), s["workspace"], s["webUrl"].rstrip("/"), s["projects"]], sort_keys=True)
+    return hashlib.pbkdf2_hmac("sha256", s["apiKey"].encode(), b"omarchy-plane-tasks cache scope 1\0" + public.encode(), 100000).hex()
+
+
+def scoped_settings():
+    """The settings, with the scope of their cache."""
+    s = settings()
+    s["scope"] = scope(s)
+    return s
 
 
 class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
@@ -389,6 +412,7 @@ def pack(d, s):
             states[pid] = [st for st in map(state, found[:MAX_STATES * 2]) if st][:MAX_STATES]
     at = d.get("fetchedAt")
     result = {"me": clean(d.get("me"), 80) or None, "workspace": s["workspace"], "webUrl": s["webUrl"],
+              "scope": s["scope"], "account": d.get("account") if is_uuid(d.get("account")) else None,
               "fetchedAt": at if type(at) is int and 0 <= at < 2 ** 40 else 0, "tasks": tasks, "states": states}
     note, cut = clean(d.get("warning"), 400), ""
     while True:
@@ -439,14 +463,31 @@ def write_cache(text):
 
 
 def load_cache(s):
-    """The cached list when there is one for these settings, else None. Only a regular file
-    (never a link) of at most MAX_OUT bytes is read."""
+    """The cached list when there is one for these settings (see scope), else None: a list
+    fetched with another key, API address, workspace, web address or project filter, or
+    written by an older version, is not one. Only a regular file (never a link) of at most
+    MAX_OUT bytes is read."""
     try:
         d = json.loads(slurp(CACHE, MAX_OUT, os.O_NOFOLLOW)[0])
     except (OSError, ValueError, RecursionError, Unusable):
         return None
-    ok = isinstance(d, dict) and isinstance(d.get("tasks"), list) and d.get("workspace") == s["workspace"] and d.get("webUrl") == s["webUrl"]
+    ok = isinstance(d, dict) and isinstance(d.get("tasks"), list) and d.get("scope") == s["scope"]
     return d if ok else None
+
+
+def drop_cache():
+    """Removes the cache: what is in it belongs to other settings or another account, and must
+    not be left behind if the refresh that found this out fails. Only the name inside the
+    checked folder is removed; a link there is removed, not followed."""
+    folder = cache_folder()
+    try:
+        os.unlink(os.path.basename(CACHE), dir_fd=folder)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise ApiError("Can't remove the cached list of other settings: " + CACHE)
+    finally:
+        os.close(folder)
 
 
 @contextlib.contextmanager
@@ -484,23 +525,23 @@ def refresh_lock():
 def cmd_list(max_age=None, quiet=False):
     # The settings and the cache are read, and the result is printed, outside the lock:
     # under it are only the requests to Plane and the replacement of the cache.
-    s = settings()
+    s = scoped_settings()
     out = None
     while out is None:
-        d = load_cache(s) if max_age else None
-        if d and type(d.get("fetchedAt")) is int and 0 <= time.time() - d["fetchedAt"] < max_age:
+        d = load_cache(s)
+        if max_age and d and type(d.get("fetchedAt")) is int and 0 <= time.time() - d["fetchedAt"] < max_age:
             out = pack(d, s)
             break
         with refresh_lock() as waited:
             # After a wait another refresh has just ended: its list is looked at first.
-            if not (waited and max_age):
-                out = fetch(s)
+            if not waited:
+                out = fetch(s, d)
     FINAL.acquire()
     print('{"ok": true}' if quiet else out, flush=True)
 
 
 def cmd_cached():
-    s = settings()
+    s = scoped_settings()
     d = load_cache(s)
     if not d:
         raise ApiError("No cached list for these settings yet")
@@ -509,12 +550,19 @@ def cmd_cached():
     print(out, flush=True)
 
 
-def fetch(s):
+def fetch(s, cached=None):
+    """Asks Plane and replaces the cache. cached is the list these settings had so far, if any:
+    without one, whatever is in the cache belongs to other settings and is removed first, and
+    so is a list of another account than the one the key turns out to belong to."""
     ws = s["workspace"]
+    if cached is None:
+        drop_cache()
     me = call(s, "/users/me/")
     if not isinstance(me, dict) or not is_uuid(me.get("id")):
         raise ApiError("Plane sent an unexpected reply on /users/me/")
     me = slim(me, ME)
+    if cached is not None and cached.get("account") != me["id"].lower():
+        drop_cache()
     odd = 0  # entries that are not what Plane documents; they are counted, not shown
     projects, known, listed = [], set(), []
     every_project = walk(s, f"/workspaces/{ws}/projects/", lambda page: listed.extend(
@@ -614,7 +662,7 @@ def fetch(s):
     if odd:
         notes.append(f"Left out {odd} entries that Plane described in an unexpected way.")
     out = pack({"me": me["display_name"] if clean(me["display_name"], 80) else me["email"],
-                "fetchedAt": int(time.time()), "tasks": tasks, "states": states_by_project,
+                "account": me["id"].lower(), "fetchedAt": int(time.time()), "tasks": tasks, "states": states_by_project,
                 "warning": " ".join(notes)}, s)
     # The panel reads this cache so it can open instantly; Plane is slow.
     FINAL.acquire()

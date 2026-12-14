@@ -10,14 +10,18 @@ import qs.Ui
 // that cache and refreshes it when it is older than refreshMinutes. Every bar
 // shares the one cache and the helper runs one refresh at a time, so a second
 // monitor doesn't double the API calls. The cache is never read here directly:
-// "plane-tasks cached" prints it checked and bounded in size.
+// "plane-tasks cached" prints it checked and bounded in size, and only when it
+// was fetched with the current settings (API address, workspace, key, account).
+// The panel shows what that command last gave and nothing else: when it gives
+// no list, the items, the counts and the badge are cleared.
 Panel {
   id: root
-  moduleName: "techspawn.plane-tasks"
-  ipcTarget: "techspawn.plane-tasks"
+  moduleName: "rajshimpi.plane-tasks"
+  ipcTarget: "rajshimpi.plane-tasks"
   manageIpc: true
 
   readonly property string cachePath: Quickshell.env("HOME") + "/.cache/omarchy/plane-tasks.json"
+  readonly property string settingsPath: Quickshell.env("HOME") + "/.config/omarchy/plane-tasks.json"
   readonly property string helper: decodeURIComponent(Qt.resolvedUrl("scripts/plane-tasks").toString().replace(/^file:\/\//, ""))
   // Minutes between refreshes while the panel is closed. 0 turns those off:
   // Plane is then only asked when the panel is opened or refresh is pressed.
@@ -82,6 +86,11 @@ Panel {
     if (showProc.running) { showQueued = true; return }
     showQueued = false
     showProc.running = true
+  }
+
+  // Nothing of an earlier list stays: not the items, the counts, the badge or the name.
+  function clearList() {
+    plane = { me: "", webUrl: "", fetchedAt: 0, warning: "", tasks: [], states: {} }
   }
 
   function str(v, max) { return typeof v === "string" ? v.slice(0, max) : "" }
@@ -154,7 +163,7 @@ Panel {
   }
 
   onOpenedChanged: {
-    if (opened) { nowSec = Math.floor(Date.now() / 1000); refresh(false) }
+    if (opened) { nowSec = Math.floor(Date.now() / 1000); loadCache(); refresh(false) }
     else moveError = ""
   }
   onFilterChanged: { limit = 50; list.contentY = 0 }
@@ -169,6 +178,17 @@ Panel {
     onFileChanged: root.loadCache()
   }
 
+  // Only says when the settings file changed. Its content is never loaded
+  // here: the helper is asked again, and gives no list when the cached one was
+  // fetched with other settings (another key, account, address or workspace).
+  FileView {
+    path: root.settingsPath
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: { root.lastTrySec = 0; root.loadCache() }
+  }
+
   Process {
     id: showProc
     command: [root.helper, "cached"]
@@ -181,8 +201,12 @@ Panel {
           if (root.plane.fetchedAt > before) root.error = ""
           return
         }
-        // No list yet: fetch one now, unless refreshing while closed is turned off.
-        if (root.plane.fetchedAt === 0 && root.refreshMinutes > 0) root.refresh(false)
+        // No list for the current settings: none yet, or the cached one belongs
+        // to other settings or another account. What was on show is dropped,
+        // also when the refresh that follows fails. Then one is fetched, unless
+        // the panel is closed and refreshing while closed is turned off.
+        root.clearList()
+        if (root.opened || root.refreshMinutes > 0) root.refresh(false)
       }
     }
     onRunningChanged: if (!running && root.showQueued) Qt.callLater(root.loadCache)
@@ -202,7 +226,9 @@ Panel {
           if (d && typeof d === "object") failure = d.ok === true ? "" : typeof d.error === "string" ? d.error : failure
         } catch (e) {}
         root.error = failure.slice(0, 300)
-        if (failure === "") root.loadCache()
+        // Also after a failure: the list on show is kept only if the helper
+        // still gives it for the current settings.
+        root.loadCache()
       }
     }
     onRunningChanged: if (!running && root.refreshQueued) Qt.callLater(root.refresh, true)

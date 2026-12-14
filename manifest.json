@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "techspawn.plane-tasks",
+  "id": "rajshimpi.plane-tasks",
   "name": "Plane Tasks",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "Raj Shimpi",
   "license": "MIT",
   "description": "Your open Plane work items in the bar: see what's in progress, open an item, or move it to In Progress / Done without the browser. Needs a Plane API token in a settings file you create; once set up it refreshes in the background every few minutes (adjustable, 0 = off).",
